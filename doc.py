@@ -1,615 +1,389 @@
-# ============================================================
-# FILE: duplicate_cluster_processing.sql
-# ============================================================
-
-"""
--- ============================================================
--- DUPLICATE CLUSTER PROCESSING
--- MATCHING ARBITRATION QUERIES
--- ============================================================
-
-
--- name: get_cluster_arbitration
-
-SELECT
-    matching_id,
-    tpn_id,
-    local_id,
-    flux_source,
-    cluster_id,
-    matching_rule,
-    confidence_score,
-    country,
-    dedup_decision,
-    dedup_decision_old,
-    created_at
-FROM matching
-WHERE cluster_id = %(cluster_id)s
-  AND flux_source = %(source)s;
-
-
--- name: get_cluster_local_ids
-
-SELECT DISTINCT
-    local_id
-FROM matching
-WHERE cluster_id = %(cluster_id)s
-  AND flux_source = %(source)s
-  AND local_id IS NOT NULL;
-
-
--- name: has_validated_matching_by_local_id
-
-SELECT EXISTS (
-    SELECT 1
-    FROM matching
-    WHERE local_id = %(local_id)s
-      AND flux_source = %(source)s
-      AND dedup_decision IS TRUE
-) AS has_validated;
-
-
--- name: has_pending_matching_by_local_id
-
-SELECT EXISTS (
-    SELECT 1
-    FROM matching
-    WHERE local_id = %(local_id)s
-      AND flux_source = %(source)s
-      AND dedup_decision IS NULL
-) AS has_pending;
-
-
--- name: is_local_id_fully_rejected
-
-SELECT
-    COUNT(*) > 0
-    AND COUNT(*) FILTER (
-        WHERE dedup_decision IS NULL
-    ) = 0
-    AND COUNT(*) FILTER (
-        WHERE dedup_decision IS TRUE
-    ) = 0
-    AND COUNT(*) FILTER (
-        WHERE dedup_decision IS FALSE
-    ) = COUNT(*) AS fully_rejected
-FROM matching
-WHERE local_id = %(local_id)s
-  AND flux_source = %(source)s;
-
-
--- name: get_validated_identifier
-
-SELECT DISTINCT
-    tpn_id,
-    local_id,
-    flux_source AS source
-FROM matching
-WHERE local_id = %(local_id)s
-  AND flux_source = %(source)s
-  AND dedup_decision IS TRUE;
-
-
--- name: get_validated_external_matching
-
-SELECT
-    matching_id,
-    tpn_id,
-    local_id,
-    flux_source,
-    cluster_id,
-    matching_rule,
-    confidence_score,
-    country,
-    dedup_decision
-FROM matching
-WHERE cluster_id = %(cluster_id)s
-  AND flux_source = %(source)s
-  AND dedup_decision IS TRUE;
-"""
-
 
 # ============================================================
 # FILE: duplicate_cluster_processing.py
 # ============================================================
 
 import logging
-import re
-from pathlib import Path
 
-import polars as pl
-
-
-EXTERNAL_SOURCES = {
-    "ORBIS",
-    "REFINITIV",
-}
-
-INTERNAL_SOURCES = {
-    "RMPM",
-    "RTX",
-}
+logger = logging.getLogger(__name__)
 
 
 class DuplicateClusterProcessing:
 
-    def __init__(
-        self,
-        db,
-        tpn_insertion,
-        sql_file_path: str,
-    ):
-        self.db = db
-        self.tpn_insertion = tpn_insertion
-        self.logger = logging.getLogger(__name__)
+    EXTERNAL_SOURCES = {"ORBIS", "REFINITIV"}
+    INTERNAL_SOURCES = {"RMPM", "RTX"}
 
-        self.queries = self._load_queries(sql_file_path)
-
-    # ========================================================
-    # SQL LOADER
-    # ========================================================
-
-    @staticmethod
-    def _load_queries(sql_file_path: str) -> dict[str, str]:
-
-        sql_content = Path(
-            sql_file_path
-        ).read_text(
-            encoding="utf-8"
-        )
-
-        pattern = re.compile(
-            r"-- name:\s*(\w+)\s*(.*?)(?=-- name:|\Z)",
-            re.DOTALL,
-        )
-
-        queries = {}
-
-        for query_name, query_sql in pattern.findall(
-            sql_content
-        ):
-            queries[query_name] = query_sql.strip()
-
-        return queries
-
-    # ========================================================
-    # ENTRY POINT
-    # ========================================================
+    def __init__(self, repository, matching_service):
+        self.repository = repository
+        self.matching_service = matching_service
 
     def process(
         self,
-        source: str,
-        cluster_id: str,
-        job_execution_id: int,
-    ) -> int:
+        source,
+        cluster_id,
+        job_execution_id
+    ):
+        source = source.upper()
 
-        self.logger.info(
-            "Starting duplicate cluster processing - "
-            "source=%s cluster_id=%s",
+        logger.info(
+            "Processing duplicate cluster: "
+            "source=%s, cluster_id=%s, job_execution_id=%s",
             source,
             cluster_id,
+            job_execution_id
         )
 
-        if source in EXTERNAL_SOURCES:
-
+        if source in self.EXTERNAL_SOURCES:
             self._process_external_source(
-                source=source,
-                cluster_id=cluster_id,
-                job_execution_id=job_execution_id,
+                source,
+                cluster_id,
+                job_execution_id
             )
 
-        elif source in INTERNAL_SOURCES:
-
+        elif source in self.INTERNAL_SOURCES:
             self._process_internal_source(
-                source=source,
-                cluster_id=cluster_id,
-                job_execution_id=job_execution_id,
+                source,
+                cluster_id,
+                job_execution_id
             )
 
         else:
-
             raise ValueError(
-                f"Unsupported source for MATCHING_ARBITRATION: "
-                f"{source}"
+                f"Unsupported source: {source}"
             )
 
-        return job_execution_id
-
     # ========================================================
-    # EXTERNAL SOURCES
+    # EXTERNAL SOURCES: ORBIS / REFINITIV
     # ========================================================
 
     def _process_external_source(
         self,
-        source: str,
-        cluster_id: str,
-        job_execution_id: int,
+        source,
+        cluster_id,
+        job_execution_id
     ):
-
-        validated_df = self.db.read_df(
-            self.queries[
-                "get_validated_external_matching"
-            ],
-            params={
-                "source": source,
-                "cluster_id": cluster_id,
-            },
+        arbitrations = self.repository.fetch_all(
+            "get_cluster_arbitration",
+            source=source,
+            cluster_id=cluster_id
         )
 
-        #
-        # External source + FALSE only
-        #
-        # Nothing to do.
-        #
-        if validated_df.is_empty():
+        for arbitration in arbitrations:
 
-            self.logger.info(
-                "No TRUE decision found for external source - "
-                "source=%s cluster_id=%s",
-                source,
-                cluster_id,
+            # Ignore rejected and pending arbitrations
+            if arbitration["arbitration"] is not True:
+                continue
+
+            matching = self.repository.fetch_one(
+                "get_validated_external_matching",
+                source=source,
+                cluster_id=cluster_id,
+                matching_id=arbitration["matching_id"]
             )
 
-            return
+            if matching is None:
+                continue
 
-        self.logger.info(
-            "Validated external arbitration found - "
-            "source=%s cluster_id=%s rows=%s",
-            source,
-            cluster_id,
-            validated_df.height,
-        )
+            # VAT processing
+            self.matching_service.process_vat(
+                source=source,
+                local_id=matching["local_id"],
+                identifier=matching["identifier"],
+                job_execution_id=job_execution_id
+            )
 
-        self._process_validated_external_matching(
-            validated_df=validated_df,
-            job_execution_id=job_execution_id,
-        )
-
-    def _process_validated_external_matching(
-        self,
-        validated_df: pl.DataFrame,
-        job_execution_id: int,
-    ):
-
-        #
-        # Reuse normal downstream matching mechanisms.
-        #
-
-        vat_pipeline = VatTaxPipeline(
-            self.db,
-            chunk_size=50_000,
-        )
-
-        vat_pipeline.run(
-            validated_df,
-            tpn_insertion=self.tpn_insertion,
-            job_execution_id=job_execution_id,
-        )
-
-        self._run_prioritization(
-            validated_df
-        )
+            # Prioritization processing
+            self.matching_service.process_prioritization(
+                source=source,
+                local_id=matching["local_id"],
+                identifier=matching["identifier"],
+                job_execution_id=job_execution_id
+            )
 
     # ========================================================
-    # INTERNAL SOURCES
+    # INTERNAL SOURCES: RMPM / RTX
     # ========================================================
 
     def _process_internal_source(
         self,
-        source: str,
-        cluster_id: str,
-        job_execution_id: int,
+        source,
+        cluster_id,
+        job_execution_id
     ):
-
-        local_ids_df = self.db.read_df(
-            self.queries[
-                "get_cluster_local_ids"
-            ],
-            params={
-                "source": source,
-                "cluster_id": cluster_id,
-            },
+        local_ids = self.repository.fetch_all(
+            "get_cluster_local_ids",
+            source=source,
+            cluster_id=cluster_id
         )
 
-        if local_ids_df.is_empty():
-
-            self.logger.info(
-                "No Local ID found for internal arbitration - "
-                "source=%s cluster_id=%s",
-                source,
-                cluster_id,
-            )
-
-            return
-
-        local_ids = (
-            local_ids_df
-            .get_column("local_id")
-            .drop_nulls()
-            .unique()
-            .to_list()
-        )
-
-        for local_id in local_ids:
+        for row in local_ids:
 
             self._process_internal_local_id(
                 source=source,
-                local_id=local_id,
-                job_execution_id=job_execution_id,
+                cluster_id=cluster_id,
+                local_id=row["local_id"],
+                job_execution_id=job_execution_id
             )
+
+    # ========================================================
+    # INTERNAL LOCAL ID PROCESSING
+    # ========================================================
 
     def _process_internal_local_id(
         self,
-        source: str,
-        local_id: str,
-        job_execution_id: int,
+        source,
+        cluster_id,
+        local_id,
+        job_execution_id
     ):
+        params = {
+            "source": source,
+            "cluster_id": cluster_id,
+            "local_id": local_id
+        }
 
-        #
-        # 1. Check whether at least one TRUE exists
-        #
+        # ----------------------------------------------------
+        # CASE 1: At least one validated matching
+        # ----------------------------------------------------
 
-        has_validated = self.db.fetch_value(
-            self.queries[
-                "has_validated_matching_by_local_id"
-            ],
-            params={
-                "source": source,
-                "local_id": local_id,
-            },
+        validated = self.repository.fetch_one(
+            "has_validated_matching_by_local_id",
+            **params
         )
 
-        if has_validated:
+        if validated["has_validated"]:
 
-            self.logger.info(
-                "Validated internal matching found - "
-                "source=%s local_id=%s",
-                source,
-                local_id,
+            identifiers = self.repository.fetch_all(
+                "get_validated_identifier",
+                **params
             )
 
-            validated_df = self.db.read_df(
-                self.queries[
-                    "get_validated_identifier"
-                ],
-                params={
-                    "source": source,
-                    "local_id": local_id,
-                },
-            )
+            for row in identifiers:
 
-            self._process_validated_internal_matching(
-                validated_df=validated_df,
-                source=source,
-                job_execution_id=job_execution_id,
-            )
-
-            return
-
-        #
-        # 2. No TRUE.
-        #
-        # Check whether at least one NULL still exists.
-        #
-
-        has_pending = self.db.fetch_value(
-            self.queries[
-                "has_pending_matching_by_local_id"
-            ],
-            params={
-                "source": source,
-                "local_id": local_id,
-            },
-        )
-
-        if has_pending:
-
-            self.logger.info(
-                "Matching arbitration still pending - "
-                "source=%s local_id=%s",
-                source,
-                local_id,
-            )
-
-            return
-
-        #
-        # 3. No TRUE and no NULL.
-        #
-        # Check whether all candidates are FALSE.
-        #
-
-        fully_rejected = self.db.fetch_value(
-            self.queries[
-                "is_local_id_fully_rejected"
-            ],
-            params={
-                "source": source,
-                "local_id": local_id,
-            },
-        )
-
-        if not fully_rejected:
-
-            self.logger.info(
-                "No action required - "
-                "source=%s local_id=%s",
-                source,
-                local_id,
-            )
-
-            return
-
-        #
-        # All possible matches for this Local ID
-        # have been rejected.
-        #
-
-        self.logger.info(
-            "All matching candidates rejected - "
-            "triggering registration - "
-            "source=%s local_id=%s",
-            source,
-            local_id,
-        )
-
-        self._run_registration(
-            source=source,
-            local_id=local_id,
-            job_execution_id=job_execution_id,
-        )
-
-    # ========================================================
-    # INTERNAL TRUE
-    # ========================================================
-
-    def _process_validated_internal_matching(
-        self,
-        validated_df: pl.DataFrame,
-        source: str,
-        job_execution_id: int,
-    ):
-
-        if validated_df.is_empty():
-            return
-
-        identifiers_df = (
-            validated_df
-            .select(
-                "tpn_id",
-                "local_id",
-                "source",
-            )
-            .unique()
-            .with_columns(
-                pl.lit(
-                    job_execution_id
-                ).alias(
-                    "job_execution_id"
+                self.matching_service.process_campaign_identifier(
+                    source=source,
+                    local_id=local_id,
+                    identifier=row["identifier"],
+                    job_execution_id=job_execution_id
                 )
+
+            logger.info(
+                "Campaign identifier triggered for local_id=%s",
+                local_id
             )
+
+            return
+
+        # ----------------------------------------------------
+        # CASE 2: At least one pending arbitration
+        # ----------------------------------------------------
+
+        pending = self.repository.fetch_one(
+            "has_pending_matching_by_local_id",
+            **params
         )
 
-        self.logger.info(
-            "Inserting validated internal identifiers - "
-            "source=%s rows=%s",
-            source,
-            identifiers_df.height,
+        if pending["has_pending"]:
+
+            logger.info(
+                "Pending arbitration for local_id=%s",
+                local_id
+            )
+
+            return
+
+        # ----------------------------------------------------
+        # CASE 3: All matchings are rejected
+        # ----------------------------------------------------
+
+        rejected = self.repository.fetch_one(
+            "is_local_id_fully_rejected",
+            **params
         )
 
-        self.tpn_insertion.insert_df(
-            identifiers_df,
-            table_key="campaign_identifier",
-        )
+        if rejected["fully_rejected"]:
 
-    # ========================================================
-    # EXISTING PIPELINES
-    # ========================================================
+            self.matching_service.process_registration(
+                source=source,
+                local_id=local_id,
+                job_execution_id=job_execution_id
+            )
 
-    def _run_prioritization(
-        self,
-        matching_df: pl.DataFrame,
-    ):
+            logger.info(
+                "Registration triggered for local_id=%s",
+                local_id
+            )
 
-        #
-        # Reuse your existing prioritization process here.
-        #
-        # Example:
-        #
-        # self.pipeline_priorization(matching_df)
-        #
 
-        self.logger.info(
-            "Running matching prioritization - rows=%s",
-            matching_df.height,
-        )
+# ============================================================
+# FILE: duplicate_cluster_processing.sql
+# Extract the SQL content below into the SQL file.
+# ============================================================
 
-        # TODO: replace by existing prioritization method
-        pass
+SQL_QUERIES = """
 
-    def _run_registration(
-        self,
-        source: str,
-        local_id: str,
-        job_execution_id: int,
-    ):
+-- ==========================================================
+-- GET CLUSTER ARBITRATION
+-- ==========================================================
 
-        self.logger.info(
-            "Running registration - "
-            "source=%s local_id=%s",
-            source,
-            local_id,
-        )
+-- name: get_cluster_arbitration
 
-        registration_pipeline = RegistrationPipeline(
-            self.db
-        )
+SELECT
+    matching_id,
+    cluster_id,
+    local_id,
+    identifier,
+    arbitration
+FROM matching_arbitration
+WHERE source = :source
+  AND cluster_id = :cluster_id;
 
-        registration_pipeline.run(
-            source=source,
-            local_id=local_id,
-            job_execution_id=job_execution_id,
-        )
+
+-- ==========================================================
+-- GET CLUSTER LOCAL IDS
+-- ==========================================================
+
+-- name: get_cluster_local_ids
+
+SELECT DISTINCT
+    local_id
+FROM matching_arbitration
+WHERE source = :source
+  AND cluster_id = :cluster_id;
+
+
+-- ==========================================================
+-- CHECK VALIDATED MATCHING
+-- ==========================================================
+
+-- name: has_validated_matching_by_local_id
+
+SELECT EXISTS (
+    SELECT 1
+    FROM matching_arbitration
+    WHERE source = :source
+      AND cluster_id = :cluster_id
+      AND local_id = :local_id
+      AND arbitration IS TRUE
+) AS has_validated;
+
+
+-- ==========================================================
+-- CHECK PENDING MATCHING
+-- ==========================================================
+
+-- name: has_pending_matching_by_local_id
+
+SELECT EXISTS (
+    SELECT 1
+    FROM matching_arbitration
+    WHERE source = :source
+      AND cluster_id = :cluster_id
+      AND local_id = :local_id
+      AND arbitration IS NULL
+) AS has_pending;
+
+
+-- ==========================================================
+-- CHECK FULLY REJECTED LOCAL ID
+-- ==========================================================
+
+-- name: is_local_id_fully_rejected
+
+SELECT
+    COUNT(*) > 0
+    AND COUNT(*) = COUNT(*) FILTER (
+        WHERE arbitration IS FALSE
+    ) AS fully_rejected
+FROM matching_arbitration
+WHERE source = :source
+  AND cluster_id = :cluster_id
+  AND local_id = :local_id;
+
+
+-- ==========================================================
+-- GET VALIDATED IDENTIFIER
+-- ==========================================================
+
+-- name: get_validated_identifier
+
+SELECT DISTINCT
+    identifier
+FROM matching_arbitration
+WHERE source = :source
+  AND cluster_id = :cluster_id
+  AND local_id = :local_id
+  AND arbitration IS TRUE;
+
+
+-- ==========================================================
+-- GET VALIDATED EXTERNAL MATCHING
+-- ==========================================================
+
+-- name: get_validated_external_matching
+
+SELECT
+    matching_id,
+    local_id,
+    identifier
+FROM matching_arbitration
+WHERE source = :source
+  AND cluster_id = :cluster_id
+  AND matching_id = :matching_id
+  AND arbitration IS TRUE;
+
+"""
 
 
 # ============================================================
 # FILE: task_processor.py
+# Integration into the existing TaskProcessor
 # ============================================================
 
-class TaskProcessor:
+"""
+from duplicate_cluster_processing import DuplicateClusterProcessing
 
-    def process_task(
-        self,
-        task: Task,
-    ):
+# Add the following branch to the existing task processor:
 
-        if task.job_execution_id is None:
-            raise ValueError(
-                f"La tâche {task.row_id} "
-                f"ne contient pas de JobExecutionId."
-            )
+elif task_type == "MATCHING_ARBITRATION":
 
-        job_execution_id = None
+    duplicate_cluster_processing = DuplicateClusterProcessing(
+        repository=self.repository,
+        matching_service=self.matching_service
+    )
 
-        if task.task_type == "UPDATE_IDENTIFICATION":
+    duplicate_cluster_processing.process(
+        source=source,
+        cluster_id=cluster_id,
+        job_execution_id=job_execution_id
+    )
+"""
 
-            self._run_update_identification(
-                task
-            )
 
-        elif task.task_type == "UPDATE_MATCHING":
+# ============================================================
+# BUSINESS RULES
+# ============================================================
 
-            job_execution_id = (
-                self._run_matching_pipeline(
-                    task
-                )
-            )
+"""
+EXTERNAL SOURCES: ORBIS / REFINITIV
 
-        elif task.task_type == "MATCHING_ARBITRATION":
+    TRUE  -> VAT + Prioritization
+    FALSE -> No action
+    NULL  -> No action
 
-            duplicate_cluster_processing = (
-                DuplicateClusterProcessing(
-                    db=self.db,
-                    tpn_insertion=self.tpn_insertion,
-                    sql_file_path=(
-                        "config/"
-                        "duplicate_cluster_processing.sql"
-                    ),
-                )
-            )
 
-            duplicate_cluster_processing.process(
-                source=task.source,
-                cluster_id=task.payload[
-                    "cluster_id"
-                ],
-                job_execution_id=(
-                    task.job_execution_id
-                ),
-            )
+INTERNAL SOURCES: RMPM / RTX
 
-            job_execution_id = (
-                task.job_execution_id
-            )
+Processing independently for each local_id:
 
-        return job_execution_id
+    [TRUE, TRUE]    -> Campaign identifier
+    [TRUE, FALSE]   -> Campaign identifier
+    [TRUE, NULL]    -> Campaign identifier
+    [FALSE, NULL]   -> Wait
+    [NULL, NULL]    -> Wait
+    [FALSE, FALSE]  -> Registration
+    [TRUE]          -> Campaign identifier
+    [FALSE]         -> Registration
+    [NULL]          -> Wait
+    []              -> No action
+"""
