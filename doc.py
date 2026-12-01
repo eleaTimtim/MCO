@@ -311,3 +311,41 @@ An Identification Update triggers entity upsert operations without replaying the
 - Archiving of obsolete cluster relationships.
 - Traceability of historical matching decisions.
 - Avoidance of unnecessary matching executions.
+
+
+
+  flowchart LR
+
+    subgraph BEFORE["Before Delta - Cluster H1"]
+        direction TB
+
+        A1["TPN_001 / ORB_A - OPEN"]
+        A2["TPN_002 / ORB_A - OPEN"]
+        A3["TPN_003 / ORB_A - OPEN"]
+    end
+
+    D["Delta received for TPN_001"]
+
+    subgraph AFTER["After Archiving - Cluster H1"]
+        direction TB
+
+        B1["TPN_001 / ORB_A - CLOSED"]
+        B2["TPN_002 / ORB_A - OPEN"]
+        B3["TPN_003 / ORB_A - OPEN"]
+    end
+
+    BEFORE --> D
+    D --> AFTER
+
+    AFTER --> W["Temporary Cluster Inconsistency"]
+    W --> X["Cluster recomputation deferred"]
+
+    classDef active fill:#D5F5E3,stroke:#239B56,color:#145A32
+    classDef closed fill:#FADBD8,stroke:#C0392B,color:#922B21
+    classDef process fill:#D6EAF8,stroke:#2874A6,color:#154360
+    classDef warning fill:#FCF3CF,stroke:#D4AC0D,color:#7D6608
+
+    class A1,A2,A3,B2,B3 active
+    class B1 closed
+    class D,X process
+    class W warning
